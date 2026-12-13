@@ -42,7 +42,7 @@ Desktop-control MCPs drive Windows like a human would: screenshots, mouse moves,
 | 👻 **Background by default** | Clicks, typing and selects go through UI Automation patterns and window messages. Your mouse stays yours. |
 | 🛡️ **Focus guard** | If an app grabs focus anyway, `win` hands it straight back and says so. |
 | ⚡ **One round trip per read** | The whole control tree comes back in a single cross-process call (UIA cache requests). Actions find their control directly by RuntimeId. |
-| 🚀 **Instant actions** | UI Automation's `AutoSetFocus` is off, so clicks don't stall 2 s trying to focus a background window. |
+| 🚀 **Fast** | About 0.17 s per click or type and 0.27 s per tree read, Python startup included. Refs are found by their UIA RuntimeId, not by re-reading the whole window. |
 | 🧩 **Works across UI stacks** | Tested on Win32, WinForms, UWP, WinUI 3 and WebView2 (WhatsApp). Anything exposing UI Automation should work. |
 | 🔤 **OCR instead of screenshots** | For canvas apps and games: `win ocr` returns text with coordinates from the built-in Windows OCR, and `win click --at` clicks there. |
 | 🔁 **Batching** | `win do` runs a sequence in one tool call. |
