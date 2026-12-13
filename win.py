@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """win: token-lean Windows app CLI for AI agents, over UI Automation.
 Docs: README.md next to this file. Needs: comtypes, pywin32, Pillow (shot only)."""
-import sys, os, json, time, ctypes, re, subprocess, shlex
+import sys, os, json, time, ctypes, re, subprocess, shlex, array, tempfile
 from ctypes import wintypes
 
 try:
@@ -15,7 +15,14 @@ comtypes.client.GetModule('UIAutomationCore.dll')
 from comtypes.gen import UIAutomationClient as U
 import win32gui, win32con, win32process, win32api
 
-UIA = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
+try:  # CUIAutomation8 elements also expose IUIAutomationElement3 (ShowContextMenu)
+    UIA = comtypes.client.CreateObject(U.CUIAutomation8, interface=U.IUIAutomation6)
+    # On by default, AutoSetFocus focuses the target before every Invoke/Toggle/Scroll/SetValue. A background
+    # window can't take focus, so each action stalled exactly 2s (measured 2.00s -> 0.00s) and some apps
+    # grabbed the foreground. Off = instant and no focus change.
+    UIA.AutoSetFocus = False
+except Exception:  # pre-Windows 10 1809
+    UIA = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
 STATE = os.path.join(os.path.expanduser('~'), '.win-cli', 'state.json')
 user32 = ctypes.windll.user32
 
@@ -27,7 +34,8 @@ class Fail(Exception):
 # ---------- UIA ids ----------
 P = dict(rid=30000, rect=30001, pid=30002, type=30003, kbfocus=30008, enabled=30010, aid=30011, cls=30012,
          hwnd=30020, offscreen=30022, name=30005, inv=30031, val=30043, tog=30041, sel=30036, exp=30028,
-         value=30045, ro=30046, toggle=30086, expstate=30070, selected=30079)
+         value=30045, ro=30046, toggle=30086, expstate=30070, selected=30079,
+         scroll=30034, scrollitem=30035, range=30033, txt=30040)
 T = {50000: 'button', 50001: 'calendar', 50002: 'checkbox', 50003: 'combobox', 50004: 'edit', 50005: 'link',
      50006: 'image', 50007: 'listitem', 50008: 'list', 50009: 'menu', 50010: 'menubar', 50011: 'menuitem',
      50012: 'progress', 50013: 'radio', 50014: 'scrollbar', 50015: 'slider', 50016: 'spinner', 50017: 'statusbar',
@@ -47,12 +55,20 @@ def clip(s, n):
 
 
 # ---------- state ----------
+# Classes whose whole-subtree fetch fails (a provider stalls ~3s then E_FAIL): read level by level instead.
+# Seeded with the WinUI 3 host panes measured failing in WhatsApp. Other failures count only for this run.
+# ponytail: not persisted, an unknown bad host costs ~3s per call; persist (with expiry) if that shows up
+POISON = {'WinUIDesktopWin32WindowClass', 'Microsoft.UI.Content.DesktopChildSiteBridge', 'InputSiteWindowClass'}
+
+
 def load():
     try:
         with open(STATE, encoding='utf8') as f:
-            return json.load(f)
+            st = json.load(f)
     except Exception:
-        return {'n': 0, 'refs': {}}
+        st = {'n': 0, 'refs': {}}
+    st.pop('poison', None), st.pop('fails', None)  # dropped experiments
+    return st
 
 
 def save(st):
@@ -60,8 +76,10 @@ def save(st):
     if len(st['refs']) > 3000:  # keep the newest refs only
         keep = sorted(st['refs'], key=lambda r: int(r[1:]))[-2000:]
         st['refs'] = {k: st['refs'][k] for k in keep}
-    with open(STATE, 'w', encoding='utf8') as f:
+    tmp = STATE + '.%d' % os.getpid()
+    with open(tmp, 'w', encoding='utf8') as f:
         json.dump(st, f)
+    os.replace(tmp, STATE)  # ponytail: atomic, last writer wins; a lock if parallel agents start clashing on refs
 
 
 # ---------- windows ----------
@@ -122,37 +140,83 @@ def head(h):
 
 
 # ---------- tree ----------
-def cache_req():
+def cache_req(scope=7):
     r = UIA.CreateCacheRequest()
     for v in P.values():
         r.AddProperty(v)
-    r.TreeScope = 7  # element + subtree
+    r.TreeScope = scope  # 1 element, 3 + children, 7 + whole subtree
     r.TreeFilter = UIA.ControlViewCondition
     return r
 
 
-def snapshot(h, el=None):
-    """Whole control tree of a window (or one element) in one cross-process call -> nested dicts."""
-    root = (el or UIA.ElementFromHandle(h)).BuildUpdatedCache(cache_req())
+def node(e):
+    """One cached element -> dict (no children)."""
+    g = e.GetCachedPropertyValue
+    return {'el': e, 'type': T.get(g(P['type']), 'custom'), 'name': g(P['name']) or '', 'aid': g(P['aid']) or '',
+            'cls': g(P['cls']) or '', 'rid': list(g(P['rid']) or []), 'off': bool(g(P['offscreen'])),
+            'enabled': bool(g(P['enabled'])), 'inv': bool(g(P['inv'])), 'val': bool(g(P['val'])),
+            'tog': bool(g(P['tog'])), 'sel': bool(g(P['sel'])), 'exp': bool(g(P['exp'])),
+            'scroll': bool(g(P['scroll'])), 'scrollitem': bool(g(P['scrollitem'])), 'range': bool(g(P['range'])),
+            'txt': bool(g(P['txt'])),
+            'value': g(P['value']) if g(P['val']) else None, 'toggle': g(P['toggle']) if g(P['tog']) else None,
+            'selected': bool(g(P['selected'])) if g(P['sel']) else None,
+            'expstate': g(P['expstate']) if g(P['exp']) else None, 'rect': g(P['rect']), 'kids': []}
 
-    def conv(e):
-        g = e.GetCachedPropertyValue
-        n = {'el': e, 'type': T.get(g(P['type']), 'custom'), 'name': g(P['name']) or '', 'aid': g(P['aid']) or '',
-             'cls': g(P['cls']) or '', 'rid': list(g(P['rid']) or []), 'off': bool(g(P['offscreen'])),
-             'enabled': bool(g(P['enabled'])), 'inv': bool(g(P['inv'])), 'val': bool(g(P['val'])),
-             'tog': bool(g(P['tog'])), 'sel': bool(g(P['sel'])), 'exp': bool(g(P['exp'])),
-             'value': g(P['value']) if g(P['val']) else None, 'toggle': g(P['toggle']) if g(P['tog']) else None,
-             'selected': bool(g(P['selected'])) if g(P['sel']) else None,
-             'expstate': g(P['expstate']) if g(P['exp']) else None, 'rect': g(P['rect']), 'kids': []}
-        try:
-            arr = e.GetCachedChildren()
-        except Exception:
-            arr = None
-        if arr:
-            n['kids'] = [conv(arr.GetElement(i)) for i in range(arr.Length)]
+
+def cached_kids(e):
+    try:
+        arr = e.GetCachedChildren()
+    except Exception:
+        return []
+    return [arr.GetElement(i) for i in range(arr.Length)] if arr else []
+
+
+def snapshot(h, el=None):
+    """Control tree of a window (or one element) -> nested dicts. One cross-process call when the app allows;
+    if a provider makes the subtree fetch fail, that branch is read level by level and its class remembered."""
+    full, level = cache_req(7), cache_req(3)
+
+    def deep(e):  # e has the whole subtree cached
+        n = node(e)
+        n['kids'] = [deep(k) for k in cached_kids(e)]
         return n
 
-    return conv(root)
+    built, missing = set(), []
+
+    def build(e, cls):
+        if cls not in POISON:
+            try:
+                return deep(e.BuildUpdatedCache(full))
+            except comtypes.COMError:
+                POISON.add(cls)  # for the rest of this run (win do, wait loops)
+        try:
+            c = e.BuildUpdatedCache(level)
+        except comtypes.COMError:
+            missing.append(cls)  # this branch is unreadable, the rest of the window still is
+            return None
+        n = node(c)
+        if n['rid'] and tuple(n['rid']) in built:  # level-by-level walks can loop (e.g. open dropdowns)
+            return None
+        built.add(tuple(n['rid']))
+        n['kids'] = [x for x in (build(k, k.CachedClassName or '') for k in cached_kids(c)) if x]
+        return n
+
+    root = el or UIA.ElementFromHandle(h)
+    n = build(root, root.CurrentClassName or '')
+    if not n:
+        raise Fail('the app refused to expose its controls (UI Automation failed). Try win shot or win ocr')
+    seen = set()  # WebView2 hosts expose the same web content under two parents: keep the first
+
+    def dedupe(x):
+        x['kids'] = [k for k in x['kids'] if not (k['rid'] and tuple(k['rid']) in seen)]
+        for k in x['kids']:
+            if k['rid']:
+                seen.add(tuple(k['rid']))
+        for k in x['kids']:
+            dedupe(k)
+    dedupe(n)
+    n['partial'] = bool(missing)  # callers that decide on absence or uniqueness must not trust a partial read
+    return n
 
 
 def interactive(n):
@@ -208,10 +272,10 @@ def outline(root, refs, o):
         ind = '  ' * depth
         if interactive(n):
             out.append(ind + tok(n, refs))
-            # menus/lists/trees: expanded children still matter (e.g. open submenu items)
-            if n['kids'] and n['type'] in ('combobox', 'treeitem', 'menuitem', 'splitbutton', 'dataitem', 'listitem') and n['expstate'] == 1:
-                children(n, depth + 1, out)
-            elif n['kids'] and n['type'] in ('dataitem', 'listitem'):
+            # a button's text children just repeat its name. Open children when they add something:
+            # expanded menus/trees, list rows, clickable containers (web apps put Invoke on divs), documents
+            if n['kids'] and (n['expstate'] == 1 or not n['name'] or
+                              n['type'] in ('dataitem', 'listitem', 'document', 'group', 'pane', 'custom')):
                 children(n, depth + 1, out)
             return
         if n['type'] in ('text', 'image', 'statusbar', 'progress'):
@@ -288,12 +352,6 @@ def walk(n):
         yield from walk(k)
 
 
-def find_node(root, rid):
-    for n in walk(root):
-        if n['rid'] == rid:
-            return n
-
-
 # ---------- resolve a ref back to a live element ----------
 def resolve(st, ref):
     if not re.fullmatch(r'c\d+', ref or ''):
@@ -304,13 +362,27 @@ def resolve(st, ref):
     h = r['hwnd']
     if not win32gui.IsWindow(h):
         raise Fail(f'window for {ref} is gone, run win list')
+    n = by_rid(h, r['rid'])
+    if n:
+        return h, n, None
+    # element re-created: same type+name+aid, but only if exactly one control matches
     root = snapshot(h)
-    n = find_node(root, r['rid'])
-    if not n:  # element re-created: same type+name+aid is good enough
-        n = next((x for x in walk(root) if x['type'] == r['type'] and x['name'] == r['name'] and x['aid'] == r['aid']), None)
-    if not n:
+    same = [x for x in walk(root) if x['type'] == r['type'] and x['name'] == r['name'] and x['aid'] == r['aid']]
+    if len(same) != 1 or root['partial']:
         raise Fail(f'stale ref {ref}, run win tree or win find again')
-    return h, n, root
+    return h, same[0], None
+
+
+def by_rid(h, rid):
+    """Direct lookup by RuntimeId: one provider-side search instead of re-reading the whole window."""
+    if not rid:
+        return None
+    try:
+        e = UIA.ElementFromHandle(h).FindFirstBuildCache(
+            7, UIA.CreatePropertyCondition(P['rid'], array.array('i', rid)), cache_req(1))
+    except comtypes.COMError:
+        return None
+    return node(e) if e else None
 
 
 def pattern(n, pid, iface):
@@ -330,19 +402,46 @@ def front(h):
     time.sleep(0.15)
 
 
-def real_click(h, n, double=False):
+def real_click(h, n, double=False, right=False, at=None):
     front(h)
-    l, t, w, hh = n['el'].CurrentBoundingRectangle.left, n['el'].CurrentBoundingRectangle.top, \
-        n['el'].CurrentBoundingRectangle.right - n['el'].CurrentBoundingRectangle.left, \
-        n['el'].CurrentBoundingRectangle.bottom - n['el'].CurrentBoundingRectangle.top
-    x, y = int(l + w / 2), int(t + hh / 2)
+    if at:
+        x, y = at
+        hit = win32gui.WindowFromPoint((x, y))  # real input goes to whatever is on top: make sure it is ours
+        if not hit or win32gui.GetAncestor(hit, 2) != win32gui.GetAncestor(h, 2):  # GA_ROOT
+            raise Fail('another window covers that point (or it is outside the window), not clicking')
+    else:
+        r = n['el'].CurrentBoundingRectangle
+        x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+    down, up = (win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP) if right else \
+        (win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP)
     old = win32api.GetCursorPos()
     win32api.SetCursorPos((x, y))
     for _ in range(2 if double else 1):
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+        win32api.mouse_event(down, 0, 0)
+        win32api.mouse_event(up, 0, 0)
     time.sleep(0.05)
     win32api.SetCursorPos(old)
+
+
+def post_click(h, x, y, double=False, right=False):
+    """Background click at screen x,y: mouse messages posted to the deepest child window there.
+    No cursor move, no focus change. Works for most Win32/canvas apps; some apps ignore posted input."""
+    hw = h
+    while True:  # walk down child windows at that point (works even if the window is covered)
+        cx, cy = win32gui.ScreenToClient(hw, (x, y))
+        c = win32gui.ChildWindowFromPointEx(hw, (cx, cy), 1 | 4)  # skip invisible + transparent
+        if not c or c == hw:
+            break
+        hw = c
+    cx, cy = win32gui.ScreenToClient(hw, (x, y))
+    lp = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+    dn, upm, dbl, mk = (0x204, 0x205, 0x206, 2) if right else (0x201, 0x202, 0x203, 1)
+    win32api.PostMessage(hw, 0x200, 0, lp)  # WM_MOUSEMOVE
+    win32api.PostMessage(hw, dn, mk, lp)
+    win32api.PostMessage(hw, upm, 0, lp)
+    if double:
+        win32api.PostMessage(hw, dbl, mk, lp)
+        win32api.PostMessage(hw, upm, 0, lp)
 
 
 VK = {'enter': 0x0D, 'tab': 0x09, 'escape': 0x1B, 'esc': 0x1B, 'backspace': 0x08, 'delete': 0x2E, 'space': 0x20,
@@ -403,11 +502,13 @@ class INPUT(ctypes.Structure):
 
 
 def send_text(text):
-    for ch in text:
+    data = text.encode('utf-16-le')  # UTF-16 units, so emoji go as surrogate pairs
+    for j in range(0, len(data), 2):
         for flags in (4, 6):  # KEYEVENTF_UNICODE, + KEYUP
             i = INPUT(type=1)
-            i.u.ki = KI(0, ord(ch), flags, 0, 0)
-            user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+            i.u.ki = KI(0, int.from_bytes(data[j:j + 2], 'little'), flags, 0, 0)
+            if not user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT)):
+                raise Fail('keyboard input was blocked (an elevated window or the lock screen has focus)')
 
 
 def native_hwnd(n, h):
@@ -436,19 +537,26 @@ def opts(f):
 
 def c_tree(st, a, f):
     h = find_window(a[0] if a else None)
-    root = snapshot(h)
     refs = Refs(st, h)
     r = f.get('expand') or f.get('region')
-    if r:
+    if r:  # read only that part of the window
         rr = st['refs'].get(r)
-        n = rr and rr['hwnd'] == h and find_node(root, rr['rid'])
+        n = rr and rr['hwnd'] == h and by_rid(h, rr['rid'])
         if not n:
             raise Fail(f'stale or unknown region ref {r}')
-        root = n
+        root = snapshot(h, n['el'])
+    else:
+        root = snapshot(h)
     o = opts(f)
     if f.get('lines'):
         o['lines'] = int(f['lines'])
-    return head(h) + '\n' + outline(root, refs, o)
+    out = head(h) + '\n' + outline(root, refs, o)
+    if not r and proc_name(h).lower() in BROWSERS and not any(n['type'] == 'document' for n in walk(root)):
+        out += '\n(page content hidden: Chromium shows it only to screen readers. For web pages use the web CLI)'
+    return out
+
+
+BROWSERS = {'chrome.exe', 'opera.exe', 'msedge.exe', 'brave.exe', 'vivaldi.exe'}
 
 
 def c_find(st, a, f):
@@ -476,13 +584,52 @@ def c_find(st, a, f):
     return '\n'.join(hits) or 'no match'
 
 
+def parse_at(h, s):
+    m = re.fullmatch(r'\s*(-?\d+)\s*,\s*(-?\d+)\s*', s or '')
+    if not m:
+        raise Fail('--at needs x,y in window pixels, as in win shot / win ocr output, e.g. --at 120,48')
+    l, t, r, b = win32gui.GetWindowRect(h)
+    x, y = l + int(m.group(1)), t + int(m.group(2))
+    if not (l <= x < r and t <= y < b):
+        raise Fail(f'--at {s} is outside the window ({r - l}x{b - t})')
+    return x, y
+
+
 def c_click(st, a, f):
+    if f.get('at'):  # coordinates: for canvas apps and games with no control tree
+        h = find_window(a[0] if a else None)
+        x, y = parse_at(h, f['at'])
+        if f.get('real'):
+            real_click(h, None, f.get('double'), f.get('right'), (x, y))
+            return 'ok (real mouse click, took focus)'
+        n = not (f.get('double') or f.get('right')) and control_at(h, x, y)
+        r = n and pattern_click(n)  # a real control there: its pattern works where posted clicks are ignored
+        if r:
+            return f'{r} ({n["type"]} "{clip(n["name"], 40)}" at that point)'
+        post_click(h, x, y, f.get('double'), f.get('right'))
+        return 'ok (posted to the window; if nothing happened the app ignores posted input, rerun with --real)'
     h, n, _ = resolve(st, a[0] if a else None)
     if f.get('real') or f.get('double'):
-        real_click(h, n, f.get('double'))
+        real_click(h, n, f.get('double'), f.get('right'))
         return 'ok (real mouse click, took focus)'
     if f.get('right'):
-        raise Fail('right click needs --real')
+        try:
+            n['el'].QueryInterface(U.IUIAutomationElement3).ShowContextMenu()
+            return 'ok context menu (win tree to see it)'
+        except Exception:
+            raise Fail(f'{a[0]} has no background context menu. Rerun with --real (takes focus)')
+    r = pattern_click(n)
+    if r:
+        return r
+    try:
+        pattern(n, 10018, U.IUIAutomationLegacyIAccessiblePattern).DoDefaultAction()
+        return 'ok (default action)'
+    except Exception:
+        raise Fail(f'{a[0]} has no background click (no Invoke/Toggle/Select pattern). Rerun with --real to use the mouse (takes focus)')
+
+
+def pattern_click(n):
+    """Click through UIA patterns, no input at all. None if the element has none of them."""
     if n['tog']:  # before Invoke: checkboxes often expose both, Toggle reports the new state
         p = pattern(n, 10015, U.IUIAutomationTogglePattern)
         p.Toggle()
@@ -497,11 +644,27 @@ def c_click(st, a, f):
         p = pattern(n, 10005, U.IUIAutomationExpandCollapsePattern)
         (p.Collapse if p.CurrentExpandCollapseState == 1 else p.Expand)()
         return 'ok ' + ('expanded' if p.CurrentExpandCollapseState == 1 else 'collapsed')
+    return None
+
+
+def control_at(h, x, y):
+    """Smallest clickable control of window h whose box holds screen point x,y. Read from the tree, not
+    hit-tested on screen, so it works while the window is covered. None on canvas apps.
+    ponytail: smallest box wins, wrong only if a same-window popup overlaps a smaller control."""
+    l, t, r, b = win32gui.GetWindowRect(h)
+    best = None
     try:
-        pattern(n, 10018, U.IUIAutomationLegacyIAccessiblePattern).DoDefaultAction()
-        return 'ok (default action)'
-    except Exception:
-        raise Fail(f'{a[0]} has no background click (no Invoke/Toggle/Select pattern). Rerun with --real to use the mouse (takes focus)')
+        root = snapshot(h)
+    except Exception:  # provider unreadable: the caller posts the click instead
+        return None
+    for n in walk(root):
+        L, T, W, H = n['rect']  # cached rect = (left, top, width, height)
+        if (n['off'] or not n['enabled'] or not (n['tog'] or n['inv'] or n['sel'] or n['exp'])
+                or n['type'] in ('window', 'pane', 'document') or W * H * 4 > (r - l) * (b - t)):
+            continue  # a box over a quarter of the window is a canvas or container: post there instead
+        if L <= x < L + W and T <= y < T + H and (not best or W * H < best['rect'][2] * best['rect'][3]):
+            best = n
+    return best
 
 
 def c_type(st, a, f):
@@ -530,6 +693,23 @@ def c_type(st, a, f):
         if f.get('enter'):
             post_key(hw, 'enter')
         return 'ok'
+    if hw and 'TRACKBAR32' in win32gui.GetClassName(hw).upper():  # native slider: its MSAA Value is fake
+        try:
+            v = int(float(text))
+        except ValueError:
+            raise Fail(f'{a[0]} is a slider, give a number')
+        user32.SendMessageW(hw, 0x405, 1, v)  # TBM_SETPOS
+        vert = win32gui.GetWindowLong(hw, win32con.GWL_STYLE) & 2  # TBS_VERT
+        user32.SendMessageW(win32gui.GetParent(hw), 0x115 if vert else 0x114, (v << 16) | 4, hw)  # WM_H/VSCROLL thumbpos
+        return f'ok {user32.SendMessageW(hw, 0x400, 0, 0)}'  # TBM_GETPOS
+    if not n['val'] and n['range']:  # slider / spinner without a text value
+        try:
+            v = float(text)
+        except ValueError:
+            raise Fail(f'{a[0]} is a slider, give a number')
+        p = pattern(n, 10003, U.IUIAutomationRangeValuePattern)
+        p.SetValue(v)
+        return f'ok {p.CurrentValue:g} (range {p.CurrentMinimum:g}..{p.CurrentMaximum:g})'
     if not n['val']:
         raise Fail(f'{a[0]} is not a settable field (no Value pattern). Rerun with --real to type with the keyboard (takes focus)')
     p = pattern(n, 10002, U.IUIAutomationValuePattern)
@@ -620,16 +800,22 @@ def c_key(st, a, f):
 def c_text(st, a, f):
     h = find_window(a[0] if a else None)
     seen, out = set(), []
+    mx = int(f.get('max') or 4000)
     for n in walk(snapshot(h)):
         if n['type'] in SKIP or n['off']:
             continue
-        for t in (n['name'], n['value'] if isinstance(n['value'], str) else None):
+        body = None
+        if n['txt'] and n['type'] in ('document', 'edit') and not n['value']:  # Word, rich editors: TextPattern
+            try:
+                body = pattern(n, 10014, U.IUIAutomationTextPattern).DocumentRange.GetText(mx)
+            except Exception:
+                pass
+        for t in (n['name'], n['value'] if isinstance(n['value'], str) else None, body):
             t = (t or '').strip()
             if t and t not in seen:
                 seen.add(t)
                 out.append(t)
     s = '\n'.join(out)
-    mx = int(f.get('max') or 4000)
     return s[:mx] + (f'\n…+{(len(s) - mx) / 1000:.1f}k chars (--max N)' if len(s) > mx else '') if s else '(no text)'
 
 
@@ -643,8 +829,10 @@ def c_wait(st, a, f):
             h = find_window(a[0])
             if not q:
                 return 'ok ' + head(h)[2:]
-            hay = '\n'.join((n['name'] or '') + ' ' + str(n['value'] or '') for n in walk(snapshot(h)))
-            if q.startswith('gone:') and q[5:] not in hay or not q.startswith('gone:') and q in hay:
+            root = snapshot(h)
+            hay = '\n'.join((n['name'] or '') + ' ' + str(n['value'] or '') for n in walk(root))
+            # gone: needs a complete read, an unreadable branch could still hold the text
+            if q.startswith('gone:') and q[5:] not in hay and not root['partial'] or not q.startswith('gone:') and q in hay:
                 return 'ok'
         except Fail:
             pass
@@ -692,16 +880,54 @@ def c_state(state):
     return run
 
 
-def c_shot(st, a, f):
+def c_scroll(st, a, f):
     if not a:
-        raise Fail('shot needs a window or ref')
-    crop = None
+        raise Fail('scroll needs a window or ref, then up|down|left|right (or into, for a ref)')
+    d = (a[1] if len(a) > 1 else 'down').lower()
     if re.fullmatch(r'c\d+', a[0]):
         h, n, _ = resolve(st, a[0])
+        if d == 'into':
+            if not n['scrollitem']:
+                raise Fail(f'{a[0]} cannot scroll itself into view')
+            pattern(n, 10017, U.IUIAutomationScrollItemPattern).ScrollIntoView()
+            return 'ok'
+        cand, e, walker = [], n['el'], UIA.ControlViewWalker
+        while e:  # the element, then its ancestors, nearest first
+            cand.append(e)
+            e = walker.GetParentElement(e)
+    else:
+        h = find_window(a[0])
+        big = [x for x in walk(snapshot(h)) if x['scroll'] and not x['off']]
+        area = lambda x: x['rect'][2] * x['rect'][3] if x['rect'] else 0  # UIA rect = left, top, width, height
+        cand = [x['el'] for x in sorted(big, key=area, reverse=True)]
+    step = 4 if f.get('small') else 3  # small/large increment
+    amt = {'down': (2, step), 'up': (2, step - 3), 'right': (step, 2), 'left': (step - 3, 2)}.get(d)
+    if not amt:
+        raise Fail(f'unknown direction {d}, use up down left right into')
+    vert, p = d in ('up', 'down'), None
+    for e in cand:  # first pane that can actually scroll on this axis
+        if e.GetCurrentPropertyValue(P['scroll']):
+            q = e.GetCurrentPattern(10004).QueryInterface(U.IUIAutomationScrollPattern)
+            if q.CurrentVerticallyScrollable if vert else q.CurrentHorizontallyScrollable:
+                p = q
+                break
+    if not p:
+        raise Fail(f'nothing scrolls {d} there. Try win key <win> pagedown, or --real')
+    for _ in range(int(f.get('n') or 1)):
+        p.Scroll(*amt)
+    v, hz = p.CurrentVerticalScrollPercent, p.CurrentHorizontalScrollPercent
+    return 'ok' + (f' v={v:.0f}%' if v >= 0 else '') + (f' h={hz:.0f}%' if hz >= 0 else '')
+
+
+def grab(st, target):
+    """Pixels of a window (or one ref's box) even behind other windows -> (PIL image, left, top) in screen px."""
+    crop = None
+    if re.fullmatch(r'c\d+', target):
+        h, n, _ = resolve(st, target)
         r = n['el'].CurrentBoundingRectangle
         crop = (r.left, r.top, r.right, r.bottom)
     else:
-        h = find_window(a[0])
+        h = find_window(target)
     import win32ui
     from PIL import Image
     was_min = win32gui.IsIconic(h)
@@ -721,14 +947,78 @@ def c_shot(st, a, f):
         info = bmp.GetInfo()
         img = Image.frombuffer('RGB', (info['bmWidth'], info['bmHeight']), bmp.GetBitmapBits(True), 'raw', 'BGRX', 0, 1)
         win32gui.DeleteObject(bmp.GetHandle()); sdc.DeleteDC(); mfc.DeleteDC(); win32gui.ReleaseDC(h, hdc)
+        wd, md = user32.GetDpiForWindow(h), ctypes.c_uint()
+        ctypes.windll.shcore.GetDpiForMonitor(user32.MonitorFromWindow(h, 2), 0, ctypes.byref(md), ctypes.byref(ctypes.c_uint()))
+        if wd and md.value and wd != md.value:  # DPI-unaware app: PrintWindow gives its unscaled pixels top-left
+            img = img.crop((0, 0, round(w * wd / md.value), round(hh * wd / md.value))).resize((w, hh), Image.LANCZOS)
     finally:
         if was_min:
             win32gui.ShowWindow(h, win32con.SW_MINIMIZE)
     if crop:
         img = img.crop((crop[0] - l, crop[1] - t, crop[2] - l, crop[3] - t))
-    out = f.get('o') or os.path.join(os.environ.get('TEMP', '.'), f'win-shot-{int(time.time() * 1000)}.png')
+        return h, img, crop[0] - l, crop[1] - t
+    return h, img, 0, 0
+
+
+def c_shot(st, a, f):
+    if not a:
+        raise Fail('shot needs a window or ref')
+    _, img, _, _ = grab(st, a[0])
+    out = f.get('o') or os.path.join(tempfile.gettempdir(), f'win-shot-{int(time.time() * 1000)}.png')
     img.save(out)
     return out
+
+
+OCR_PS = r'''param($p)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
+$as = [System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | select -First 1
+function Await($op, $t) { $k = $as.MakeGenericMethod($t).Invoke($null, @($op)); $null = $k.Wait(-1); $k.Result }
+$f = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile])
+$s = Await ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$d = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$b = Await ($d.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+$r = Await ($e.RecognizeAsync($b)) ([Windows.Media.Ocr.OcrResult])
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+foreach ($l in $r.Lines) { $w = $l.Words | % { $_.BoundingRect }
+  "{0} {1} {2} {3}`t{4}" -f [int]($w | % X | measure -Min).Minimum, [int]($w | % Y | measure -Min).Minimum, [int]($w | % { $_.X + $_.Width } | measure -Max).Maximum, [int]($w | % { $_.Y + $_.Height } | measure -Max).Maximum, $l.Text }
+'''
+
+
+def c_ocr(st, a, f):
+    """Text on screen via the Windows OCR engine, for apps with no control tree. No image goes to the agent."""
+    if not a:
+        raise Fail('ocr needs a window or ref')
+    from PIL import Image
+    h, img, ox, oy = grab(st, a[0])
+    k = 2  # upscale: small UI fonts OCR much better
+    d = tempfile.mkdtemp(prefix='win-ocr-')
+    png, ps = os.path.join(d, 'i.png'), os.path.join(d, 'ocr.ps1')
+    img.resize((img.width * k, img.height * k), Image.LANCZOS).save(png)
+    with open(ps, 'w', encoding='utf-8-sig') as fh:
+        fh.write(OCR_PS)
+    try:
+        r = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps, png],
+                           capture_output=True, timeout=60)
+    finally:
+        for x in (png, ps):
+            try:
+                os.remove(x)
+            except OSError:
+                pass
+        os.rmdir(d)
+    if r.returncode:
+        raise Fail('Windows OCR failed: ' + clip(r.stderr.decode('utf-8', 'replace'), 300))
+    out = []
+    for line in r.stdout.decode('utf-8', 'replace').splitlines():
+        m = re.match(r'([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)\t(.*)', line)
+        if m:
+            x0, y0, x1, y1 = (float(v) / k for v in m.groups()[:4])
+            out.append(f'"{clip(m.group(5), 120)}" @{int(ox + (x0 + x1) / 2)},{int(oy + (y0 + y1) / 2)}')
+    return '\n'.join(out) + f'\n(@x,y = window px: win click {wid(h)} --at x,y)' if out else '(no text found)'
 
 
 def c_do(st, a, f):
@@ -762,16 +1052,19 @@ HELP = f"""win <cmd> [args]   (docs: {os.path.join(os.path.dirname(os.path.abspa
   list                       top-level windows: * = foreground, w<id> "title" exe
   tree <win> [-i] [--all] [--region ref] [--expand ref] [--max N] [--raw]   control outline with refs
   find <win> <text|type:text>                  e.g. win find notepad button:Save
-  click <ref> [--real] [--double]              background Invoke/Toggle/Select; --real uses the mouse
-  type <ref> <text> [--clear] [--append] [--enter] [--real]
+  click <ref> [--right] [--real] [--double]    background Invoke/Toggle/Select/context menu; --real uses the mouse
+  click <win> --at x,y [--right] [--real]      window px from shot/ocr: the control there, else a posted click
+  type <ref> <text> [--clear] [--append] [--enter] [--real]   (sliders: a number)
   select <ref> <option>      key <win|ref> <Enter|ctrl+s|...> [--real]
+  scroll <win|ref> [up|down|left|right|into] [--n N] [--small]
   text <win> [--max N]       wait <win> [text|gone:text] [--t s]
   launch <cmd>               close|focus|min|max|restore <win>
-  shot <win|ref> [--o file]  do (commands on stdin)   selftest
+  shot <win|ref> [--o file]  ocr <win|ref>   do (commands on stdin)   selftest
 <win> = w<id> from list, or part of the title, or exe name (notepad)."""
 
 CMDS = {'list': c_list, 'tree': c_tree, 'find': c_find, 'click': c_click, 'type': c_type, 'select': c_select,
         'key': c_key, 'text': c_text, 'wait': c_wait, 'launch': c_launch, 'close': c_close, 'shot': c_shot,
+        'scroll': c_scroll, 'ocr': c_ocr,
         'focus': c_state('focus'), 'min': c_state('min'), 'max': c_state('max'), 'restore': c_state('restore'),
         'do': c_do, 'selftest': c_selftest, 'help': lambda st, a, f: HELP}
 def keep_focus(fn):
@@ -791,9 +1084,9 @@ def keep_focus(fn):
     return run
 
 
-for _c in ('click', 'type', 'select', 'key'):
+for _c in ('click', 'type', 'select', 'key', 'scroll'):
     CMDS[_c] = keep_focus(CMDS[_c])
-BOOL = {'real', 'double', 'right', 'clear', 'append', 'enter', 'raw', 'all', 'i', 'interactive'}
+BOOL = {'real', 'double', 'right', 'clear', 'append', 'enter', 'raw', 'all', 'i', 'interactive', 'small'}
 
 
 def parse(argv):

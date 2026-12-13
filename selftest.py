@@ -5,7 +5,7 @@ import win32gui
 
 PS = r'''
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @"
+Add-Type -WarningAction SilentlyContinue -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @"
 using System.Windows.Forms;
 public class TF : Form { protected override bool ShowWithoutActivation { get { return true; } } }
 "@
@@ -20,7 +20,8 @@ $bt = New-Object Windows.Forms.Button; $bt.Text = 'Go'; $bt.Top = 130; $bt.Left 
 $bt.Add_Click({ $lbl.Text = 'clicked:' + $tb.Text + '-' + $cb.Checked + '-' + $co.SelectedItem })
 $lb = New-Object Windows.Forms.ListBox; $lb.Top = 170; $lb.Left = 10; $lb.Width = 380; $lb.Height = 290; $lb.AccessibleName = 'Items'
 1..300 | % { [void]$lb.Items.Add("Item $_") }
-$f.Controls.AddRange(@($lbl,$tb,$cb,$co,$bt,$lb))
+$tr = New-Object Windows.Forms.TrackBar; $tr.Top = 40; $tr.Left = 220; $tr.Width = 170; $tr.Minimum = 0; $tr.Maximum = 10; $tr.AccessibleName = 'Level'
+$f.Controls.AddRange(@($lbl,$tb,$cb,$co,$bt,$lb,$tr))
 [Windows.Forms.Application]::Run($f)
 '''
 
@@ -64,7 +65,9 @@ def run(st, CMDS, f):
         check('toggle checkbox', c('click', ag).startswith('ok [x]'), c('tree', 'winwrote selftest', i=True))
         s = c('select', fr, 'Beta')
         check('select combobox option', s.startswith('ok Beta'), s)
-        check('click button (Invoke)', c('click', go).startswith('ok'))
+        t0 = time.time()
+        check('click button', c('click', go).startswith('ok'))
+        check('click is fast (<1s)', time.time() - t0 < 1, f'{time.time() - t0:.2f}s')
         check('wait for text', c('wait', 'winwrote selftest', 'clicked:hello-True-Beta', t='5') == 'ok')
         check('text', 'clicked:hello-True-Beta' in c('text', 'winwrote selftest'))
         check('type --append', c('type', q, ' world', append=True).startswith('ok') and 'hello world' in c('tree', 'winwrote selftest'))
@@ -74,6 +77,30 @@ def run(st, CMDS, f):
         except Exception as x:
             stale = str(x)
         check('unknown ref error', 'unknown ref' in stale, stale)
+        lv = ref(c('find', 'winwrote selftest', 'slider:Level'), r'\[(c\d+) slider')
+        s = c('type', lv, '7') if lv else 'no slider ref'
+        check('slider set', s.startswith('ok 7'), s)
+        items = ref(c('find', 'winwrote selftest', 'list:Items'), r'\[(c\d+) list')
+        s = c('scroll', items, 'down', n='3') if items else 'no list ref'
+        check('scroll list', s.startswith('ok v=') and not s.startswith('ok v=0%'), s)
+        o = c('ocr', 'winwrote selftest')
+        check('ocr reads text', 'clicked' in o, o)
+        gb = re.search(r'"Go" @(\d+),(\d+)', o)  # WinForms buttons ignore posted clicks: --at must find the control
+        s = c('click', 'winwrote selftest', at='%s,%s' % gb.groups()) if gb else 'ocr missed "Go"'
+        check('click --at a WinForms button', 'button "Go"' in s and
+              c('wait', 'winwrote selftest', 'clicked:hello world-True-Beta', t='5') == 'ok', s)
+        rows = re.findall(r'"Item [^"]*" @(\d+),(\d+)', o)  # native listbox rows honor posted clicks
+        w = ''
+        if rows:  # a middle row: the first one can sit on the list's border
+            g = CMDS['click'].__globals__  # call the poster itself: --at would find the row and Select it instead
+            hw = g['find_window']('winwrote selftest')
+            g['post_click'](hw, *g['parse_at'](hw, '%s,%s' % rows[len(rows) // 2]))
+            for _ in range(20):  # posted, so it lands asynchronously
+                w = c('find', 'winwrote selftest', 'listitem:Item')  # OCR may misread the number: any row selected
+                if 'selected' in w:
+                    break
+                time.sleep(0.1)
+        check('posted click at ocr coords', 'selected' in w, w or o)
         check('foreground never changed', win32gui.GetForegroundWindow() == fg,
               f'{win32gui.GetWindowText(fg)!r} -> {win32gui.GetWindowText(win32gui.GetForegroundWindow())!r}')
         shot = c('shot', 'winwrote selftest', o=os.path.join(tempfile.gettempdir(), 'win-selftest.png'))

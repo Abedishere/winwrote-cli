@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-f7d031?style=for-the-badge&labelColor=0d1117)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%E2%89%A53.10-f5a623?style=for-the-badge&logo=python&logoColor=white&labelColor=0d1117)](https://python.org)
 [![UI Automation](https://img.shields.io/badge/UI_Automation-native-f5a623?style=for-the-badge&labelColor=0d1117)](https://learn.microsoft.com/windows/win32/winauto/entry-uiauto-win32)
-[![Selftest](https://img.shields.io/badge/selftest-20%2F20-ef6c2b?style=for-the-badge&labelColor=0d1117)](selftest.py)
+[![Selftest](https://img.shields.io/badge/selftest-26%2F26-ef6c2b?style=for-the-badge&labelColor=0d1117)](selftest.py)
 
 ![Windows](https://img.shields.io/badge/Windows_10%2F11-161b22?style=flat-square&logo=windows&logoColor=f5a623)
 ![Win32](https://img.shields.io/badge/Win32-161b22?style=flat-square)
@@ -41,8 +41,10 @@ Desktop-control MCPs drive Windows like a human would: screenshots, mouse moves,
 | 🪶 **Token-lean** | The whole Windows Calculator is about 1.5k characters of text. No screenshots needed. |
 | 👻 **Background by default** | Clicks, typing and selects go through UI Automation patterns and window messages. Your mouse stays yours. |
 | 🛡️ **Focus guard** | If an app grabs focus anyway, `win` hands it straight back and says so. |
-| ⚡ **One round trip per read** | The whole control tree comes back in a single cross-process call (UIA cache requests). |
-| 🧩 **Works across UI stacks** | Tested on Win32, WinForms and UWP. Anything exposing UI Automation should work. |
+| ⚡ **One round trip per read** | The whole control tree comes back in a single cross-process call (UIA cache requests). Actions find their control directly by RuntimeId. |
+| 🚀 **Instant actions** | UI Automation's `AutoSetFocus` is off, so clicks don't stall 2 s trying to focus a background window. |
+| 🧩 **Works across UI stacks** | Tested on Win32, WinForms, UWP, WinUI 3 and WebView2 (WhatsApp). Anything exposing UI Automation should work. |
+| 🔤 **OCR instead of screenshots** | For canvas apps and games: `win ocr` returns text with coordinates from the built-in Windows OCR, and `win click --at` clicks there. |
 | 🔁 **Batching** | `win do` runs a sequence in one tool call. |
 
 ## 🚀 Install
@@ -50,7 +52,7 @@ Desktop-control MCPs drive Windows like a human would: screenshots, mouse moves,
 ```bash
 git clone https://github.com/Abedishere/winwrote-cli
 pip install comtypes pywin32 pillow
-python winwrote-cli/win.py selftest      # -> selftest ok (20/20)
+python winwrote-cli/win.py selftest      # -> selftest ok (26/26)
 ```
 
 Put a shim on your PATH so agents can call `win`:
@@ -92,20 +94,25 @@ $ win find calculator "Display is"
 | `win tree <win>` | The window's controls as an outline with refs (`-i` = refs only) |
 | `win tree <win> --region <ref>` | Just one part of the window |
 | `win find <win> <text>` | Find controls, e.g. `win find notepad button:Save` |
-| `win click <ref>` | Clicks in the background (Invoke / Toggle / Select / Expand) |
-| `win type <ref> <text> [--clear] [--append] [--enter]` | Fills a field in the background |
+| `win click <ref> [--right]` | Clicks in the background (Invoke / Toggle / Select / Expand, or opens the context menu) |
+| `win click <win> --at x,y` | Clicks at window coordinates (from `ocr` or `shot`): through the control found there in the tree if there is one, else a posted click. Both run in the background |
+| `win type <ref> <text> [--clear] [--append] [--enter]` | Fills a field in the background (sliders take a number) |
 | `win select <ref> <option>` | Picks a combobox, list or tab item |
 | `win key <win\|ref> <Enter\|ctrl+s\|...>` | Sends a key (modifiers need `--real`) |
-| `win text <win>` | All visible text |
+| `win scroll <win\|ref> [up\|down\|left\|right\|into] [--n N]` | Scrolls a list or document (`into` scrolls a ref into view) |
+| `win text <win>` | All visible text, including document bodies |
 | `win wait <win> [text\|gone:text]` | Waits for a window or some text |
 | `win launch <command>` | Starts an app and prints its new window |
 | `win focus\|min\|max\|restore\|close <win>` | Window management |
+| `win ocr <win\|ref>` | On-screen text with coordinates, via Windows OCR. No image goes to the agent |
 | `win shot <win\|ref>` | Screenshot to a PNG path. Works even behind other windows |
 | `win do` | Runs many commands in one call (one per line, from stdin) |
 
 `<win>` can be the id from `win list`, part of the title, or the exe name (`notepad`, `calc`).
 
 **`--real`** on `click`, `type` or `key` uses the actual mouse and keyboard, for the odd control with no automation support. It takes focus, and the output says so.
+
+No control tree (games, canvas apps)? `win ocr <win>` then `win click <win> --at x,y`. Reach for `win shot` only when you need pixels.
 
 ## 🥊 Why not Windows MCP?
 
@@ -115,7 +122,7 @@ $ win find calculator "Display is"
 | How it acts | Moves the mouse, types keys | UI Automation patterns, window messages |
 | Can you use your PC meanwhile? | Not really | Yes. Focus is guarded |
 | Cost per step | An image, or thousands of tokens | One line: `ok` |
-| Canvas apps, games, custom-drawn UIs | ✅ via screenshots | ❌ They have no control tree. Use `--real` plus `shot` |
+| Canvas apps, games, custom-drawn UIs | ✅ via screenshots | ✅ via `ocr` (text + coordinates) and `click --at` |
 
 ## 🤖 Using it from an agent
 
@@ -143,14 +150,17 @@ flowchart LR
 - **Refs are UIA RuntimeIds.** They stay the same across calls while the control exists. If the app rebuilt it, the ref is matched again by type, name and AutomationId. Failing that, you get `stale ref`.
 - **Classic Win32 controls** get special handling. UIA's built-in Win32 proxy focuses a control before acting on it, so edits are filled with `WM_SETTEXT` and comboboxes with `CB_SETCURSEL` plus `CBN_SELCHANGE`. No focus change.
 - **Folding.** If the outline fits the budget (8000 chars by default), you get all of it. Otherwise runs of same-type siblings collapse into `…+N similar`, and `--expand <ref>` opens them.
-- **Screenshots** use `PrintWindow` with `PW_RENDERFULLCONTENT`, so covered windows still capture.
+- **Screenshots** use `PrintWindow` with `PW_RENDERFULLCONTENT`, so covered windows still capture. `ocr` runs that image through `Windows.Media.Ocr` in a PowerShell child process: no extra install. DPI-unaware apps are scaled back up, so `ocr` coordinates match the real controls.
+- **Hung providers.** Some hosts (WinUI 3 panes in WhatsApp) make the one-call tree fetch fail after ~3 s. Those branches are read level by level instead, and the failing class is skipped for the rest of that read.
+- **Focus.** `AutoSetFocus` is off on the UIA client. Left on, every action first tries to focus the target and stalls exactly 2 s when the window is in the background.
 
 </details>
 
 ## 🚧 Limits
 
 - **Minimized UWP apps** (Calculator, Settings, the new Notepad) are suspended by Windows and expose no controls. Keep them open, even behind other windows. Classic Win32 and WinForms apps work while minimized.
-- **Canvas-drawn UIs** (games, some Electron/Chromium surfaces): use [playwrote](https://github.com/Abedishere/playwrote-cli) for anything web, and `--real` plus `shot` for the rest.
+- **Browsers** (Chrome, Opera, Edge) only expose page content while they think a screen reader runs, and turn it off again later; `win tree` says so when the page is hidden. Use [playwrote](https://github.com/Abedishere/playwrote-cli) for anything web. Electron and WebView2 apps usually do expose it.
+- **Canvas-drawn UIs** (games): `ocr` + `click --at`. Some apps ignore posted clicks: add `--real`. A posted double-click can bring a WinForms window to the front.
 - **Elevated apps** need `win` to run elevated too, which is a Windows UIPI rule.
 
 ## 📄 License
