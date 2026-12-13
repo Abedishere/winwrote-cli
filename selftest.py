@@ -71,6 +71,18 @@ def run(st, CMDS, f):
         check('wait for text', c('wait', 'winwrote selftest', 'clicked:hello-True-Beta', t='5') == 'ok')
         check('text', 'clicked:hello-True-Beta' in c('text', 'winwrote selftest'))
         check('type --append', c('type', q, ' world', append=True).startswith('ok') and 'hello world' in c('tree', 'winwrote selftest'))
+        s = c('click', 'winwrote selftest/button:Go')
+        check('selector click', s.startswith('ok') and 'button "Go"' in s, s)
+        try:
+            c('click', 'winwrote selftest/button:Nope', t='0.3'); s = ''
+        except Exception as x:
+            s = str(x)
+        check('selector miss is an error', 'nothing matches' in s, s)
+        try:
+            c('click', 'winwrote selftest/listitem:Item', t='0'); s = ''
+        except Exception as x:
+            s = str(x)
+        check('selector never guesses', 'ambiguous' in s, s)
         check('refs are stable across calls', ref(c('find', 'winwrote selftest', 'button:Go'), r'\[(c\d+) button') == go)
         try:
             c('click', 'c999999'); stale = ''

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """win: token-lean Windows app CLI for AI agents, over UI Automation.
 Docs: README.md next to this file. Needs: comtypes, pywin32, Pillow (shot only)."""
-import sys, os, json, time, ctypes, re, subprocess, shlex, array, tempfile
+import sys, os, json, time, ctypes, re, array, unicodedata
 from ctypes import wintypes
 
 try:
@@ -9,20 +9,24 @@ try:
 except Exception:
     pass
 
-import comtypes, comtypes.client
+import comtypes
 comtypes.CoInitialize()
-comtypes.client.GetModule('UIAutomationCore.dll')
-from comtypes.gen import UIAutomationClient as U
+try:  # comtypes.client costs ~40ms a call: only needed once, to generate the wrapper
+    from comtypes.gen import UIAutomationClient as U
+except ImportError:
+    import comtypes.client
+    comtypes.client.GetModule('UIAutomationCore.dll')
+    from comtypes.gen import UIAutomationClient as U
 import win32gui, win32con, win32process, win32api
 
 try:  # CUIAutomation8 elements also expose IUIAutomationElement3 (ShowContextMenu)
-    UIA = comtypes.client.CreateObject(U.CUIAutomation8, interface=U.IUIAutomation6)
+    UIA = comtypes.CoCreateInstance(U.CUIAutomation8._reg_clsid_, interface=U.IUIAutomation6)
     # On by default, AutoSetFocus focuses the target before every Invoke/Toggle/Scroll/SetValue. A background
     # window can't take focus, so each action stalled exactly 2s (measured 2.00s -> 0.00s) and some apps
     # grabbed the foreground. Off = instant and no focus change.
     UIA.AutoSetFocus = False
 except Exception:  # pre-Windows 10 1809
-    UIA = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
+    UIA = comtypes.CoCreateInstance(U.CUIAutomation._reg_clsid_, interface=U.IUIAutomation)
 STATE = os.path.join(os.path.expanduser('~'), '.win-cli', 'state.json')
 user32 = ctypes.windll.user32
 
@@ -172,8 +176,22 @@ def cached_kids(e):
 
 
 def snapshot(h, el=None):
-    """Control tree of a window (or one element) -> nested dicts. One cross-process call when the app allows;
-    if a provider makes the subtree fetch fail, that branch is read level by level and its class remembered."""
+    """Control tree of a window (or one element) -> nested dicts."""
+    n = read_tree(h, el)
+    # Electron apps (VS Code, Obsidian, Discord...) build page content only once a query reaches the document,
+    # so the first read sees it empty. ponytail: up to 1s of re-reads; a truly blank page pays that once.
+    if el is None and win32gui.GetClassName(h) == 'Chrome_WidgetWin_1':
+        for _ in range(10):
+            if not any(d['type'] == 'document' and not d['kids'] for d in walk(n)):
+                break
+            time.sleep(0.1)
+            n = read_tree(h)
+    return n
+
+
+def read_tree(h, el=None):
+    """One cross-process call when the app allows; if a provider makes the subtree fetch fail,
+    that branch is read level by level and its class skipped for the rest of this run."""
     full, level = cache_req(7), cache_req(3)
 
     def deep(e):  # e has the whole subtree cached
@@ -235,7 +253,10 @@ class Refs:
             k = 'c%d' % self.st['n']
             if n['rid']:
                 self.byrid[tuple(n['rid'])] = k
-        self.st['refs'][k] = {'hwnd': self.h, 'rid': n['rid'], 'type': n['type'], 'name': n['name'], 'aid': n['aid']}
+        old = self.st['refs'].get(k) or {}
+        # label = last non-empty name: web inputs drop their name while they hold text (WhatsApp search)
+        self.st['refs'][k] = {'hwnd': self.h, 'rid': n['rid'], 'type': n['type'], 'name': n['name'], 'aid': n['aid'],
+                              'label': n['name'] or old.get('label', '')}
         return k
 
 
@@ -248,11 +269,27 @@ def tok(n, refs):
     if n['value'] is not None and n['type'] in ('edit', 'combobox', 'document', 'spinner', 'slider') or \
             (n['value'] and n['type'] not in ('link',)):
         s += f' ="{clip(str(n["value"]), 50)}"'
+    elif n['type'] == 'combobox':  # XAML comboboxes (Settings) hold their choice in the Selection pattern only
+        try:
+            arr = n['el'].GetCurrentPattern(10001).QueryInterface(U.IUIAutomationSelectionPattern).GetCurrentSelection()
+            s += f' ="{clip(", ".join(arr.GetElement(i).CurrentName for i in range(arr.Length)), 50)}"'
+        except Exception:
+            pass
     if n['expstate'] in (0, 1) and n['type'] in ('combobox', 'treeitem', 'menuitem', 'splitbutton', 'button'):
         s += ' collapsed' if n['expstate'] == 0 else ' expanded'
     if not n['enabled']:
         s += ' disabled'
     return s + ']'
+
+
+def norm(s):
+    """Field text compared loosely on whitespace only: editors add newlines and nbsp."""
+    return ' '.join(s.split())
+
+
+def plain(s):
+    """Text without bidi/format marks and with single spaces, for comparing names."""
+    return ' '.join(''.join(c for c in s if unicodedata.category(c) != 'Cf').split())
 
 
 def sig(n):
@@ -266,31 +303,42 @@ def outline(root, refs, o):
     def visible(n):
         return n['type'] not in SKIP and (show_all or not n['off'])
 
-    def render(n, depth, out):
+    def render(n, depth, out, row=''):
+        """row = name of the nearest clickable ancestor: parts that only repeat it are left out."""
         if not visible(n):
             return
         ind = '  ' * depth
+        repeats = bool(n['name']) and plain(n['name']) in plain(row) or \
+            bool(row) and not n['name'] and n['type'] in ('group', 'custom', 'dataitem', 'listitem')  # unnamed part of a row
         if interactive(n):
+            vk = [k for k in n['kids'] if visible(k)]
+            if not (n['inv'] or n['tog'] or n['sel'] or n['exp'] or n['val']) and len(vk) == 1 \
+                    and interactive(vk[0]) and vk[0]['name'] == n['name']:
+                return render(vk[0], depth, out, row)  # pattern-less wrapper of its clickable twin (WhatsApp rows)
+            if repeats and not (n['inv'] or n['tog']) and n['type'] in ('dataitem', 'listitem', 'treeitem', 'group', 'custom', 'text'):
+                return children(n, depth, out, row)  # a piece of the row: clicking the row does it
             out.append(ind + tok(n, refs))
             # a button's text children just repeat its name. Open children when they add something:
             # expanded menus/trees, list rows, clickable containers (web apps put Invoke on divs), documents
             if n['kids'] and (n['expstate'] == 1 or not n['name'] or
                               n['type'] in ('dataitem', 'listitem', 'document', 'group', 'pane', 'custom')):
-                children(n, depth + 1, out)
+                children(n, depth + 1, out, n['name'] if n['type'] != 'document' else row)
             return
         if n['type'] in ('text', 'image', 'statusbar', 'progress'):
-            if n['name'] or n['value']:
+            if (n['name'] or n['value']) and not repeats:
                 extra = f' ={clip(str(n["value"]), 40)}' if n['type'] == 'progress' and n['value'] else ''
                 out.append(ind + ('img "%s"' % clip(n['name'], 80) if n['type'] == 'image' else clip(n['name'], 200)) + extra)
-            children(n, depth, out)
+            children(n, depth, out, row)
             return
-        if n['name'] and n['type'] not in ('pane', 'custom') or n['type'] in ('menubar', 'toolbar', 'list', 'tree', 'tab', 'grid', 'table', 'menu', 'group') and n['name']:
-            out.append(ind + f'{n["type"]} "{clip(n["name"], 50)}":')
-            children(n, depth + 1, out)
+        if not repeats and (n['name'] and n['type'] not in ('pane', 'custom') or n['type'] in ('menubar', 'toolbar', 'list', 'tree', 'tab', 'grid', 'table', 'menu', 'group') and n['name']):
+            sub = []
+            children(n, depth + 1, sub, row)
+            out.append(ind + (f'{n["type"]} "{clip(n["name"], 50)}":' if sub else clip(n['name'], 200)))  # empty: just its label
+            out.extend(sub)
         else:
-            children(n, depth, out)
+            children(n, depth, out, row)
 
-    def children(n, depth, out):
+    def children(n, depth, out, row=''):
         kids = [k for k in n['kids'] if visible(k)]
         i = 0
         while i < len(kids):
@@ -301,11 +349,11 @@ def outline(root, refs, o):
             show = o.get('show')
             if show and len(run) >= max(FOLD_MIN, show + 3):
                 for k in run[:show]:
-                    render(k, depth, out)
+                    render(k, depth, out, row)
                 out.append('  ' * depth + f'…+{len(run) - show} similar (win tree {wid(refs.h)} --expand {refs.get(n)})')
             else:
                 for k in run:
-                    render(k, depth, out)
+                    render(k, depth, out, row)
             i = j
 
     def draw(show):
@@ -353,9 +401,65 @@ def walk(n):
 
 
 # ---------- resolve a ref back to a live element ----------
+HIT = []  # what a selector resolved to, echoed after the action
+SEL_WAIT = [3.0]  # seconds a selector waits for its control (--t)
+
+
+def is_ref(s):
+    return bool(re.fullmatch(r'c\d+', s or '') or re.fullmatch(r'[^/]+/.+', s or ''))
+
+
+def select_node(st, sel, wait=3.0):
+    """'<win>/<type:text>' -> the one control it names. Exact name beats prefix beats substring; a plain
+    wrapper loses to its clickable twin; two separate matches = error (never a guess). Waits for the
+    control to appear, so a do-batch can step through screens."""
+    w, q = sel.split('/', 1)
+    role = None
+    m = re.fullmatch(r'([a-z]+):(.*)', q)
+    if m:
+        role, q = m.group(1), m.group(2)
+    said, q = q, plain(q).lower()
+    end = time.time() + wait
+    while True:
+        h = find_window(w)
+        label = {tuple(v['rid']): v.get('label', '') for v in st['refs'].values() if v['hwnd'] == h and v['rid']}
+        name = lambda n: plain(n['name'] or label.get(tuple(n['rid']), ''))
+        hits, inside = [], {}  # inside: id of a hit -> ids of the hits it sits within (a piece of that row)
+        def scan(n, under):
+            ok = not n['off'] and n['type'] not in SKIP and (n['type'] == role if role else interactive(n)) \
+                and q in (name(n) + ' ' + n['aid']).lower()
+            if ok:
+                hits.append(n)
+                inside[id(n)] = under
+            for k in n['kids']:
+                scan(k, under + (id(n),) if ok else under)
+        scan(snapshot(h), ())
+        for tier in (lambda s: s == q, lambda s: s.startswith(q), lambda s: True):
+            best = [n for n in hits if tier(name(n).lower())]
+            if best:
+                break
+        acts = [n for n in best if n['inv'] or n['tog'] or n['sel'] or n['exp'] or n['val']]
+        best = acts or best
+        ids = {id(n) for n in best}
+        best = [n for n in best if not ids & set(inside[id(n)])]
+        if len(best) == 1:
+            refs = Refs(st, h)
+            HIT.append(tok(best[0], refs))
+            return h, best[0], None
+        if best or time.time() > end:
+            break
+        time.sleep(0.2)
+    if not best:
+        raise Fail(f'nothing matches "{sel}" (waited {wait:g}s). win find {w} "{said}" to look')
+    refs = Refs(st, h)
+    raise Fail(f'"{sel}" is ambiguous, be more specific or use a ref:\n' + '\n'.join(tok(n, refs) for n in best[:8]))
+
+
 def resolve(st, ref):
+    if is_ref(ref) and '/' in ref:
+        return select_node(st, ref, SEL_WAIT[0])
     if not re.fullmatch(r'c\d+', ref or ''):
-        raise Fail('needs a ref like c12 (from win tree or win find)')
+        raise Fail('needs a ref like c12 (from win tree or win find), or a selector like notepad/button:Save')
     r = st['refs'].get(ref)
     if not r:
         raise Fail(f'unknown ref {ref}, run win tree or win find again')
@@ -406,12 +510,11 @@ def real_click(h, n, double=False, right=False, at=None):
     front(h)
     if at:
         x, y = at
-        hit = win32gui.WindowFromPoint((x, y))  # real input goes to whatever is on top: make sure it is ours
-        if not hit or win32gui.GetAncestor(hit, 2) != win32gui.GetAncestor(h, 2):  # GA_ROOT
-            raise Fail('another window covers that point (or it is outside the window), not clicking')
     else:
         r = n['el'].CurrentBoundingRectangle
         x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+    if not ours(win32gui.WindowFromPoint((x, y)), h):  # real input goes to whatever is on top
+        raise Fail('another window covers that point (or it is outside the window), not clicking')
     down, up = (win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP) if right else \
         (win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP)
     old = win32api.GetCursorPos()
@@ -421,6 +524,14 @@ def real_click(h, n, double=False, right=False, at=None):
         win32api.mouse_event(up, 0, 0)
     time.sleep(0.05)
     win32api.SetCursorPos(old)
+
+
+def ours(w, h):
+    """Window w belongs to app window h (same root, or a popup it owns)."""
+    if not w:
+        return False
+    r, rh = win32gui.GetAncestor(w, 2), win32gui.GetAncestor(h, 2)  # GA_ROOT
+    return r == rh or win32gui.GetWindow(r, 4) == rh  # GW_OWNER
 
 
 def post_click(h, x, y, double=False, right=False):
@@ -675,9 +786,26 @@ def c_type(st, a, f):
     if f.get('real'):
         front(h)
         n['el'].SetFocus()
+        # no own window = web/XAML content (WhatsApp): UIA claims focus but keys get lost until a real click
+        if not native_hwnd(n, 0) or not n['el'].CurrentHasKeyboardFocus:
+            real_click(h, n)
+        if not ours(win32gui.GetForegroundWindow(), h):  # keys go to the foreground window: never someone else's
+            raise Fail(f'could not bring {a[0]} to the front, nothing typed')
+        p = pattern(n, 10002, U.IUIAutomationValuePattern) if n['val'] else None
+        before = (p.CurrentValue or '') if p else ''
+        send_combo('ctrl+a' if f.get('clear') else 'ctrl+end')
         if f.get('clear'):
-            send_combo('ctrl+a'); send_combo('delete')
+            send_combo('delete')
         send_text(text)
+        if p:  # the whole field must read as expected before anything else (Enter would send it)
+            want = norm(text if f.get('clear') else before + text)
+            for _ in range(10):
+                got = norm(p.CurrentValue or '')
+                if got == want:
+                    break
+                time.sleep(0.05)
+            else:
+                raise Fail(f'typed, but {a[0]} holds "{clip(got, 40)}", not "{clip(want, 40)}"; check it before going on')
         if f.get('enter'):
             send_combo('enter')
         return 'ok (real keyboard, took focus)'
@@ -717,6 +845,13 @@ def c_type(st, a, f):
         raise Fail(f'{a[0]} is read-only')
     new = text if f.get('clear') or not f.get('append') else (p.CurrentValue or '') + text
     p.SetValue(new)
+    for _ in range(5):  # some editors (WhatsApp's message box) accept SetValue and drop it: never report a fake ok
+        got = p.CurrentValue or ''
+        if norm(got) == norm(new):
+            break
+        time.sleep(0.05)
+    else:
+        raise Fail(f'{a[0]} ignored the background text (it holds "{clip(got, 40)}"). Rerun with --real (takes focus)')
     if f.get('enter'):
         post_key(native_hwnd(n, h), 'enter')
     return 'ok'
@@ -782,14 +917,14 @@ def c_key(st, a, f):
     if len(a) < 2:
         raise Fail('key needs a window (or ref) and a key: win key notepad ctrl+s')
     target, combo = a[0], a[1]
-    if re.fullmatch(r'c\d+', target):
+    if is_ref(target):
         h, n, _ = resolve(st, target)
         hw = native_hwnd(n, h)
     else:
         h = hw = find_window(target)
     if f.get('real'):
         front(h)
-        if re.fullmatch(r'c\d+', target):
+        if is_ref(target):
             n['el'].SetFocus()
         send_combo(combo)
         return 'ok (real keyboard, took focus)'
@@ -844,6 +979,7 @@ def c_launch(st, a, f):
     if not a:
         raise Fail('launch needs a command, e.g. win launch notepad')
     before = set(windows())
+    import subprocess
     subprocess.Popen(' '.join(a), shell=True)
     end = time.time() + float(f.get('t') or 15)
     while time.time() < end:
@@ -884,7 +1020,7 @@ def c_scroll(st, a, f):
     if not a:
         raise Fail('scroll needs a window or ref, then up|down|left|right (or into, for a ref)')
     d = (a[1] if len(a) > 1 else 'down').lower()
-    if re.fullmatch(r'c\d+', a[0]):
+    if is_ref(a[0]):
         h, n, _ = resolve(st, a[0])
         if d == 'into':
             if not n['scrollitem']:
@@ -922,7 +1058,7 @@ def c_scroll(st, a, f):
 def grab(st, target):
     """Pixels of a window (or one ref's box) even behind other windows -> (PIL image, left, top) in screen px."""
     crop = None
-    if re.fullmatch(r'c\d+', target):
+    if is_ref(target):
         h, n, _ = resolve(st, target)
         r = n['el'].CurrentBoundingRectangle
         crop = (r.left, r.top, r.right, r.bottom)
@@ -963,6 +1099,7 @@ def grab(st, target):
 def c_shot(st, a, f):
     if not a:
         raise Fail('shot needs a window or ref')
+    import tempfile
     _, img, _, _ = grab(st, a[0])
     out = f.get('o') or os.path.join(tempfile.gettempdir(), f'win-shot-{int(time.time() * 1000)}.png')
     img.save(out)
@@ -992,6 +1129,7 @@ def c_ocr(st, a, f):
     """Text on screen via the Windows OCR engine, for apps with no control tree. No image goes to the agent."""
     if not a:
         raise Fail('ocr needs a window or ref')
+    import subprocess, tempfile
     from PIL import Image
     h, img, ox, oy = grab(st, a[0])
     k = 2  # upscale: small UI fonts OCR much better
@@ -1022,6 +1160,7 @@ def c_ocr(st, a, f):
 
 
 def c_do(st, a, f):
+    import shlex
     out = []
     lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip() and not l.strip().startswith('#')]
     for i, line in enumerate(lines, 1):
@@ -1071,7 +1210,11 @@ def keep_focus(fn):
     """Some UIA providers focus the app while acting. Background actions hand focus straight back."""
     def run(st, a, f):
         fg = win32gui.GetForegroundWindow()
+        SEL_WAIT[0] = float(f.get('t') or 3)
+        HIT.clear()
         out = fn(st, a, f)
+        if HIT:  # selector: say what was hit, so a wrong match shows
+            out += ' -> ' + HIT[0]
         if f.get('real') or f.get('double') or not fg or win32gui.GetForegroundWindow() == fg:
             return out
         try:

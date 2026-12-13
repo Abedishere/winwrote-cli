@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-f7d031?style=for-the-badge&labelColor=0d1117)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%E2%89%A53.10-f5a623?style=for-the-badge&logo=python&logoColor=white&labelColor=0d1117)](https://python.org)
 [![UI Automation](https://img.shields.io/badge/UI_Automation-native-f5a623?style=for-the-badge&labelColor=0d1117)](https://learn.microsoft.com/windows/win32/winauto/entry-uiauto-win32)
-[![Selftest](https://img.shields.io/badge/selftest-26%2F26-ef6c2b?style=for-the-badge&labelColor=0d1117)](selftest.py)
+[![Selftest](https://img.shields.io/badge/selftest-29%2F29-ef6c2b?style=for-the-badge&labelColor=0d1117)](selftest.py)
 
 ![Windows](https://img.shields.io/badge/Windows_10%2F11-161b22?style=flat-square&logo=windows&logoColor=f5a623)
 ![Win32](https://img.shields.io/badge/Win32-161b22?style=flat-square)
@@ -45,14 +45,14 @@ Desktop-control MCPs drive Windows like a human would: screenshots, mouse moves,
 | 🚀 **Fast** | About 0.17 s per click or type and 0.27 s per tree read, Python startup included. Refs are found by their UIA RuntimeId, not by re-reading the whole window. |
 | 🧩 **Works across UI stacks** | Tested on Win32, WinForms, UWP, WinUI 3 and WebView2 (WhatsApp). Anything exposing UI Automation should work. |
 | 🔤 **OCR instead of screenshots** | For canvas apps and games: `win ocr` returns text with coordinates from the built-in Windows OCR, and `win click --at` clicks there. |
-| 🔁 **Batching** | `win do` runs a sequence in one tool call. |
+| 🔁 **Batching + selectors** | `win do` runs a sequence in one tool call, and `<win>/<type:text>` selectors (`"whatsapp/button:Send"`) stand in for refs, so a whole flow needs no tree read. Selectors never guess: two different matches is an error. |
 
 ## 🚀 Install
 
 ```bash
 git clone https://github.com/Abedishere/winwrote-cli
 pip install comtypes pywin32 pillow
-python winwrote-cli/win.py selftest      # -> selftest ok (26/26)
+python winwrote-cli/win.py selftest      # -> selftest ok (29/29)
 ```
 
 Put a shim on your PATH so agents can call `win`:
@@ -107,6 +107,7 @@ $ win find calculator "Display is"
 | `win ocr <win\|ref>` | On-screen text with coordinates, via Windows OCR. No image goes to the agent |
 | `win shot <win\|ref>` | Screenshot to a PNG path. Works even behind other windows |
 | `win do` | Runs many commands in one call (one per line, from stdin) |
+| `<win>/<type:text>` | A selector, usable wherever a ref is. Exact > prefix > substring, waits up to 3 s (`--t`), errors on ties |
 
 `<win>` can be the id from `win list`, part of the title, or the exe name (`notepad`, `calc`).
 
@@ -147,6 +148,8 @@ flowchart LR
 <details>
 <summary><b>More detail</b></summary>
 
+- **Typed text is checked.** `type` reads the field back; if the app dropped the text you get an error, never a fake `ok`.
+- **Electron apps** (VS Code, Obsidian, Discord) build their page tree only after the first query, so the first read re-reads for up to 1 s.
 - **Refs are UIA RuntimeIds.** They stay the same across calls while the control exists. If the app rebuilt it, the ref is matched again by type, name and AutomationId. Failing that, you get `stale ref`.
 - **Classic Win32 controls** get special handling. UIA's built-in Win32 proxy focuses a control before acting on it, so edits are filled with `WM_SETTEXT` and comboboxes with `CB_SETCURSEL` plus `CBN_SELCHANGE`. No focus change.
 - **Folding.** If the outline fits the budget (8000 chars by default), you get all of it. Otherwise runs of same-type siblings collapse into `…+N similar`, and `--expand <ref>` opens them.
